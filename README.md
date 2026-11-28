@@ -1,122 +1,157 @@
-# GridDehazeNet
-This repo contains the official training and testing codes for our paper:
+# GridDehazeNet for NH-HAZE Non-Homogeneous Image Dehazing
 
-### GridDehazeNet: Attention-Based Multi-Scale Network for Image Dehazing
-[Xiaohong Liu](https://jhc.sjtu.edu.cn/~xiaohongliu/)<sup>[*](#myfootnote1)</sup>, Yongrui Ma<sup>[*](#myfootnote1)</sup>, Zhihao Shi, [Jun Chen](http://www.ece.mcmaster.ca/~junchen/)
+Modernized PyTorch implementation of **GridDehazeNet** (*Liu et al., ICCV 2019*) adapted and extended for the **NH-HAZE** non-homogeneous dehazing benchmark (*Ancuti et al., CVPRW 2020*), engineered to run cleanly on an **NVIDIA RTX 3060 Ti (8GB VRAM)** workstation.
 
-<a name="myfootnote1">*</a> _Equal contribution_
+## Key Modernizations & Extensions
 
-Published on _2019 IEEE International Conference on Computer Vision (ICCV)_
+- **Modern PyTorch & Scikit-Image Compatibility**: Updated `torchvision.models.vgg16` to `VGG16_Weights.IMAGENET1K_V1` (with backward-compatible fallback), replaced deprecated `skimage.measure.compare_psnr`/`compare_ssim` with `skimage.metrics.peak_signal_noise_ratio` and `structural_similarity(channel_axis=2, data_range=1.0)`, and removed legacy multi-GPU `DataParallel` assumptions for single-GPU/CPU portability.
+- **Automatic Mixed Precision (`--use_amp`)**: Supports `torch.amp.autocast` + `GradScaler` so `512x512` patch training fits comfortably inside 8GB VRAM.
+- **Leak-Free NH-HAZE Split (`prepare_data.py`)**: Deterministic 45 / 5 / 5 split (`01–45` train, `46–50` val, `51–55` test) resized cleanly to `1600x1200` (4:3, Bicubic).
+- **Modular Loss (`loss.py`)**:
+  - `baseline`: `SmoothL1Loss` (`256x256` crops)
+  - `modified`: `SmoothL1Loss + lambda_vgg * PerceptualLoss(VGG16) + lambda_ssim * (1 - MS-SSIM)` (`512x512` crops, defaults `lambda_vgg=0.04`, `lambda_ssim=0.5`)
+- **Structured Logging & Publication Visuals (`train.py`, `evaluate.py`)**: Exports per-epoch CSV logs (`checkpoints/<exp_name>/training_log.csv`), test metrics (`results/metrics_summary.csv`), zoomed-inset comparison grids (`results/comparison_grid.png`, `results/comparisons/`), and training curves (`results/training_curves.png`).
 
-[[Paper](https://jhc.sjtu.edu.cn/~xiaohongliu/papers/2019griddehazenet.pdf)]
-___
+---
 
-## Prerequisites
-- Python >= 3.6  
-- [Pytorch](https://pytorch.org/) >= 1.0  
-- Torchvision >= 0.2.2  
-- Pillow >= 5.1.0  
-- Numpy >= 1.14.3
-- Scipy >= 1.1.0
+## Repository Structure
 
-## Introduction
-- ```train.py``` and ```test.py``` are the entry codes for training and testing the GridDehazeNet.
-- ```train_data.py``` and ```val_data.py``` are used to load the training and validation/testing datasets.
-- ```model.py``` defines the model of GridDehazeNet, and ```residual_dense_block.py``` builds the [RDB](https://arxiv.org/abs/1802.08797) block.
-- ```perceptual.py``` defines the network for [perceptual loss](https://arxiv.org/abs/1603.08155).
-- ```utils.py``` contains all corresponding utilities.
-- ```indoor_haze_best_3_6``` and ```outdoor_haze_best_3_6``` are the trained weights for indoor and outdoor in SOTS from [RESIDE](https://sites.google.com/view/reside-dehaze-datasets/reside-v0?authuser=0), where 3 and 6 stand for the network rows and columns (please read our paper for more details).
-- The ```./trainning_log/indoor_log.txt``` and ```./trainning_log/outdoor_log.txt``` record the logs.
-- The testing hazy images are saved in ```./indoor_results/``` or ```./outdoor_results/``` according to the image category.
-- The ```./data/``` folder stores the data for training and testing.
+```text
+GridDehazeNet/
+├── prepare_data.py          # NH-HAZE 45/5/5 split & 1600x1200 Bicubic preprocessing
+├── train_data.py            # Training Dataset (configurable crop size, random H-flip)
+├── val_data.py              # Validation/Test Dataset (dynamic paths, mod-16 padding)
+├── model.py                 # GridDehazeNet architecture
+├── residual_dense_block.py  # Residual Dense Block (RDB)
+├── perceptual.py            # VGG-16 perceptual loss network
+├── loss.py                  # Modular baseline & modified loss functions
+├── utils.py                 # PSNR/SSIM metrics, AMP helpers, checkpoint utilities
+├── train.py                 # Training pipeline with AMP and CSV logging
+├── test.py                  # Standalone inference/testing script
+├── evaluate.py              # Full test evaluation, zoom-inset grids & training curves
+├── requirements.txt
+└── environment.yml
+```
 
-## Quick Start
+---
 
-### 1. Testing
-Clone this repo in environment that satisfies the prerequisites
+## Step-by-Step Lab Execution Guide
+
+### 1. Environment Installation (Lab PC)
+
+#### Option A: Conda (Recommended)
+```bash
+git clone <YOUR_GITHUB_REPO_URL>
+cd GridDehazeNet
+conda env create -f environment.yml
+conda activate griddehazenet-nhhaze
+```
+
+#### Option B: Python `venv` + `pip` (Python 3.10+)
+```bash
+git clone <YOUR_GITHUB_REPO_URL>
+cd GridDehazeNet
+python -m venv .venv
+# Linux/macOS: source .venv/bin/activate
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+
+pip install --upgrade pip
+# Install PyTorch with CUDA 12.1 (adjust cu121/cu124 to match your NVIDIA driver)
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+pip install -r requirements.txt
+```
+
+Verify GPU visibility:
+```bash
+python -c "import torch; print('CUDA:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
+```
+
+---
+
+### 2. Dataset Preparation (`prepare_data.py`)
+
+Place the 55 raw NH-HAZE pairs (`01_hazy.png`, `01_GT.png`, ..., `55_hazy.png`, `55_GT.png`) inside `./raw_nh_haze/` (or pass `--raw_dir /path/to/NH-HAZE`), then run:
 
 ```bash
-$ git clone https://github.com/proteus1991/GridDehazeNet.git
-$ cd GridDehazeNet
+python prepare_data.py --raw_dir ./raw_nh_haze --output_dir ./data
 ```
-Run ```test.py``` using default hyper-parameter settings. 
-```bash
-$ python3 test.py
-```
-If everything goes well, you will see the following messages shown in your bash
 
-```
---- Hyper-parameters for testing ---
-val_batch_size: 1
-network_height: 3
-network_width: 6
-num_dense_layer: 4
-growth_rate: 16
-lambda_loss: 0.04
-category: indoor
---- Testing starts! ---
-val_psnr: 32.16, val_ssim: 0.9836
-validation time is 113.5568
-```
-This is our testing results of SOTS indoor dataset. For SOTS outdoor dataset, run
+This creates:
+- `./data/train/{hazy,gt}/` (`01.png` – `45.png`) + `train_list.txt`
+- `./data/val/{hazy,gt}/` (`46.png` – `50.png`) + `val_list.txt`
+- `./data/test/{hazy,gt}/` (`51.png` – `55.png`) + `test_list.txt`
+
+---
+
+### 3. Experiment 1 — Baseline (`256x256`, `SmoothL1Loss`, 100 Epochs)
 
 ```bash
-$ python3 test.py -category outdoor
+python train.py \
+  --exp_mode baseline \
+  --exp_name baseline \
+  --crop_size 256 \
+  --train_batch_size 8 \
+  --epochs 100 \
+  --learning_rate 1e-3 \
+  --lr_step 20 \
+  --lr_decay 0.5
 ```
 
-If you want to change the default settings (e.g. modifying the ```val_batch_size``` since you have multiple GPUs), simply run
+Outputs saved to `checkpoints/baseline/`:
+- `best_model.pth` (highest validation PSNR)
+- `latest_checkpoint.pth` (for `--resume`)
+- `training_log.csv` (`epoch,train_loss,val_psnr,val_ssim,lr,epoch_time_sec`)
+- `config.json`
+
+---
+
+### 4. Experiment 2 — Modified (`512x512`, `SmoothL1 + VGG16 + MS-SSIM`, 100 Epochs, AMP Enabled)
 
 ```bash
-$ python3 test.py -val_batch_size 2
+python train.py \
+  --exp_mode modified \
+  --exp_name modified \
+  --crop_size 512 \
+  --train_batch_size 4 \
+  --epochs 100 \
+  --learning_rate 1e-3 \
+  --lr_step 20 \
+  --lr_decay 0.5 \
+  --lambda_vgg 0.04 \
+  --lambda_ssim 0.5 \
+  --use_amp
 ```
-It is exactly the same way to modify any other hyper-parameters as shown above. For more details about the meaning of each hyper-parameter, please run
+
+> **RTX 3060 Ti (8GB VRAM) Note:** `--train_batch_size 4` with `--use_amp` keeps peak VRAM comfortably below 8GB at `512x512` resolution. Because NH-HAZE contains 45 training scenes, you can optionally pass `--repeat_factor 8` (360 crops/epoch) if you want more gradient updates per epoch.
+
+---
+
+### 5. Evaluation & Report Visualization (`evaluate.py`)
+
+Run evaluation on `./data/test/` (`51.png` – `55.png`) comparing both trained models:
 
 ```bash
-$ python3 test.py -h
+python evaluate.py \
+  --test_dir ./data/test \
+  --test_list ./data/test/test_list.txt \
+  --baseline_ckpt ./checkpoints/baseline/best_model.pth \
+  --modified_ckpt ./checkpoints/modified/best_model.pth \
+  --baseline_log ./checkpoints/baseline/training_log.csv \
+  --modified_log ./checkpoints/modified/training_log.csv \
+  --output_dir ./results \
+  --use_amp
 ```
 
-### 2. Training
-To retrain or fine-tune the GridDehazeNet, first download the ITS (for indoor) and OTS (for outdoor) training datasets from [RESIDE](https://sites.google.com/view/reside-dehaze-datasets/reside-v0?authuser=0).
-Then, copy ```hazy``` and ```clear``` folders from downloaded ITS and OTS to ```./data/train/indoor/``` and ```./data/train/outdoor/```. Here we provide the indoor and outdoor training list in ```trainlist.txt``` for reproduction purpose. Also, we found some hazy images in training set are quite similar to the testing set (use the same ground-truth images but with different parameters to generate hazy images). For fairness, we carefully remove all of them from the training set and write the rest in ```trainlist.txt```.
+Generated report assets in `./results/`:
+- `results/metrics_summary.csv` — Per-image and mean PSNR/SSIM table (`Hazy`, `Baseline`, `Modified`, `Gain`)
+- `results/comparison_grid.png` — Combined 5-scene visual grid with zoomed detail insets
+- `results/comparisons/compare_51.png` … `compare_55.png` — High-resolution per-scene comparison figures
+- `results/training_curves.png` — Training loss, validation PSNR, and validation SSIM curves
+- `results/baseline/` & `results/modified/` — Dehazed test PNGs
 
-If you hope to use your own training dataset, please follow the same folder structure in ```./data/train/```. More details can be found in ```train_data.py```.
+---
 
-After putting the training dataset into the correct path, we can train the GridDehazeNet by simply running ```train.py``` using default settings.
-Similar to the [testing step](#quick-start), if there is no error raised, you will see the following messages shown in your bash
+## References
 
-```
---- Hyper-parameters for training ---
-learning_rate: 0.001
-crop_size: [240, 240]
-train_batch_size: 18
-val_batch_size: 1
-network_height: 3
-network_width: 6
-num_dense_layer: 4
-growth_rate: 16
-lambda_loss: 0.04
-category: indoor
---- weight loaded ---
-Total_params: 958051
-old_val_psnr: 32.16, old_val_ssim: 0.9836
-Learning rate sets to 0.001.
-Epoch: 0, Iteration: 0
-Epoch: 0, Iteration: 100
-...
-```
-Follow the instruction in [testing](#quick-start) to modify the default settings.
-
-## Cite
-If you use any part of this code, please kindly cite
-
-```
-@inproceedings{liuICCV2019GridDehazeNet,
-    title={GridDehazeNet: Attention-Based Multi-Scale Network for Image Dehazing},
-    author={Liu, Xiaohong and Ma, Yongrui and Shi, Zhihao and Chen, Jun},
-    booktitle={ICCV},
-    year={2019}
-}
-```
-
-
-
+- **GridDehazeNet**: X. Liu, Y. Ma, Z. Shi, and J. Chen, *"GridDehazeNet: Attention-Based Multi-Scale Network for Image Dehazing,"* ICCV 2019.
+- **NH-HAZE Dataset**: C. O. Ancuti, C. Ancuti, and R. Timofte, *"NH-HAZE: An Image Dehazing Benchmark with Non-Homogeneous Hazy and Haze-Free Images,"* CVPRW 2020.

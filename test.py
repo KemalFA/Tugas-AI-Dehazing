@@ -1,80 +1,87 @@
 """
 paper: GridDehazeNet: Attention-Based Multi-Scale Network for Image Dehazing
 file: test.py
-about: main entrance for validating/testing the GridDehazeNet
+about: standalone inference and validation script for GridDehazeNet on NH-HAZE
 author: Xiaohong Liu
 date: 01/08/19
 """
 
 # --- Imports --- #
-import time
-import torch
 import argparse
+import os
+import time
+
+import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
-from val_data import ValData
+
 from model import GridDehazeNet
-from utils import validation
-
-# --- Parse hyper-parameters  --- #
-parser = argparse.ArgumentParser(description='Hyper-parameters for GridDehazeNet')
-parser.add_argument('-network_height', help='Set the network height (row)', default=3, type=int)
-parser.add_argument('-network_width', help='Set the network width (column)', default=6, type=int)
-parser.add_argument('-num_dense_layer', help='Set the number of dense layer in RDB', default=4, type=int)
-parser.add_argument('-growth_rate', help='Set the growth rate in RDB', default=16, type=int)
-parser.add_argument('-lambda_loss', help='Set the lambda in loss function', default=0.04, type=float)
-parser.add_argument('-val_batch_size', help='Set the validation/test batch size', default=1, type=int)
-parser.add_argument('-category', help='Set image category (indoor or outdoor?)', default='indoor', type=str)
-args = parser.parse_args()
-
-network_height = args.network_height
-network_width = args.network_width
-num_dense_layer = args.num_dense_layer
-growth_rate = args.growth_rate
-lambda_loss = args.lambda_loss
-val_batch_size = args.val_batch_size
-category = args.category
-
-print('--- Hyper-parameters for testing ---')
-print('val_batch_size: {}\nnetwork_height: {}\nnetwork_width: {}\nnum_dense_layer: {}\ngrowth_rate: {}\nlambda_loss: {}\ncategory: {}'
-      .format(val_batch_size, network_height, network_width, num_dense_layer, growth_rate, lambda_loss, category))
-
-# --- Set category-specific hyper-parameters  --- #
-if category == 'indoor':
-    val_data_dir = './data/test/SOTS/indoor/'
-elif category == 'outdoor':
-    val_data_dir = './data/test/SOTS/outdoor/'
-else:
-    raise Exception('Wrong image category. Set it to indoor or outdoor for RESIDE dateset.')
+from utils import load_checkpoint, validation
+from val_data import ValData
 
 
-# --- Gpu device --- #
-device_ids = [Id for Id in range(torch.cuda.device_count())]
-device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+def parse_args():
+    parser = argparse.ArgumentParser(description='Test GridDehazeNet on NH-HAZE')
+    parser.add_argument('--data_dir', type=str, default='./data/test', help='Test dataset directory')
+    parser.add_argument('--list_file', type=str, default='./data/test/test_list.txt', help='Path to test image list')
+    parser.add_argument('--checkpoint', type=str, default='./checkpoints/modified/best_model.pth', help='Model checkpoint path')
+    parser.add_argument('--output_dir', type=str, default='./results/test_outputs', help='Directory to save dehazed images')
+    parser.add_argument('--val_batch_size', type=int, default=1, help='Validation/test batch size')
+    parser.add_argument('--num_workers', type=int, default=4, help='DataLoader worker count')
+    parser.add_argument('--network_height', type=int, default=3, help='Network height (rows)')
+    parser.add_argument('--network_width', type=int, default=6, help='Network width (columns)')
+    parser.add_argument('--num_dense_layer', type=int, default=4, help='Dense layers per RDB')
+    parser.add_argument('--growth_rate', type=int, default=16, help='Growth rate in RDB')
+    parser.add_argument('--use_amp', action='store_true', help='Enable mixed precision inference')
+    parser.add_argument('--no_save', action='store_true', help='Disable saving dehazed output PNGs')
+    return parser.parse_args()
 
 
-# --- Validation data loader --- #
-val_data_loader = DataLoader(ValData(val_data_dir), batch_size=val_batch_size, shuffle=False, num_workers=24)
+def main():
+    args = parse_args()
+
+    device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+    print(f'--- Testing GridDehazeNet on {device} ---')
+    print(f'Checkpoint: {args.checkpoint}')
+    print(f'Data dir:   {args.data_dir} ({args.list_file})')
+
+    test_dataset = ValData(val_data_dir=args.data_dir, list_file=args.list_file)
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=args.val_batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+    net = GridDehazeNet(
+        height=args.network_height,
+        width=args.network_width,
+        num_dense_layer=args.num_dense_layer,
+        growth_rate=args.growth_rate,
+    ).to(device)
+
+    if torch.cuda.device_count() > 1:
+        net = nn.DataParallel(net)
+
+    if not os.path.exists(args.checkpoint):
+        raise FileNotFoundError(f"Checkpoint not found: {args.checkpoint}")
+
+    load_checkpoint(net, args.checkpoint, device)
+
+    start_time = time.time()
+    val_psnr, val_ssim = validation(
+        net,
+        test_loader,
+        device,
+        output_dir=args.output_dir,
+        save_tag=not args.no_save,
+        use_amp=args.use_amp,
+    )
+    elapsed = time.time() - start_time
+
+    print(f'Test PSNR: {val_psnr:.2f} dB | Test SSIM: {val_ssim:.4f} | Time: {elapsed:.2f}s')
 
 
-# --- Define the network --- #
-net = GridDehazeNet(height=network_height, width=network_width, num_dense_layer=num_dense_layer, growth_rate=growth_rate)
-
-
-# --- Multi-GPU --- #
-net = net.to(device)
-net = nn.DataParallel(net, device_ids=device_ids)
-
-
-# --- Load the network weight --- #
-net.load_state_dict(torch.load('{}_haze_best_{}_{}'.format(category, network_height, network_width)))
-
-
-# --- Use the evaluation model in testing --- #
-net.eval()
-print('--- Testing starts! ---')
-start_time = time.time()
-val_psnr, val_ssim = validation(net, val_data_loader, device, category, save_tag=True)
-end_time = time.time() - start_time
-print('val_psnr: {0:.2f}, val_ssim: {1:.4f}'.format(val_psnr, val_ssim))
-print('validation time is {0:.4f}'.format(end_time))
+if __name__ == '__main__':
+    main()

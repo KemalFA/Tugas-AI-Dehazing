@@ -1,0 +1,14 @@
+# Core Deep Learning (install CUDA build matching your GPU driver on the lab PC, e.g. cu121/cu124)
+torch>=2.0.0
+torchvision>=0.15.0
+
+# Image Processing, Metrics & Losses
+scikit-image>=0.20.0
+pytorch-msssim>=1.0.0
+pillow>=9.5.0
+opencv-python>=4.7.0
+numpy>=1.24.0
+
+# Training Utilities & Visualization
+tqdm>=4.65.0
+matplotlib>=3.7.0
